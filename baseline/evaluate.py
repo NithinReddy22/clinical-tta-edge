@@ -37,6 +37,37 @@ except ImportError as e:
 # Core evaluation
 # ---------------------------------------------------------------------------
 
+def evaluate_loaded_yolo(model: YOLO, data_yaml: str, split: str = "val", device: str = "cpu"):
+    """Run YOLOv8 validation directly on an in-memory (potentially TTA-adapted) YOLO instance."""
+    model.model.eval()
+    for p in model.model.parameters():
+        p.requires_grad_(False)
+
+    results = model.val(
+        data=data_yaml,
+        split=split,
+        device=device,
+        verbose=False,
+        save_json=False,
+        conf=0.001,
+        iou=0.6,
+        project="runs/detect",
+    )
+
+    metrics = {
+        "data": data_yaml,
+        "split": split,
+        "device": device,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "mAP50": float(results.box.map50),
+        "mAP50_95": float(results.box.map),
+        "precision": float(results.box.mp),
+        "recall": float(results.box.mr),
+        "per_class_ap50": results.box.ap50.tolist() if hasattr(results.box, "ap50") else [],
+    }
+    return metrics, results
+
+
 def evaluate(model_path: str, data_yaml: str, split: str = "val", device: str = "cpu"):
     """
     Run YOLOv8 validation on the specified dataset split.
@@ -51,30 +82,8 @@ def evaluate(model_path: str, data_yaml: str, split: str = "val", device: str = 
         dict with mAP50, mAP50_95, per-class metrics, and entropy stats.
     """
     model = YOLO(model_path)
-
-    results = model.val(
-        data=data_yaml,
-        split=split,
-        device=device,
-        verbose=True,
-        save_json=True,       # saves per-image predictions to JSON
-        conf=0.001,           # low threshold to capture full precision-recall curve
-        iou=0.6,
-    )
-
-    metrics = {
-        "model": model_path,
-        "data": data_yaml,
-        "split": split,
-        "device": device,
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "mAP50": float(results.box.map50),
-        "mAP50_95": float(results.box.map),
-        "precision": float(results.box.mp),
-        "recall": float(results.box.mr),
-        "per_class_ap50": results.box.ap50.tolist() if hasattr(results.box, "ap50") else [],
-    }
-
+    metrics, results = evaluate_loaded_yolo(model, data_yaml=data_yaml, split=split, device=device)
+    metrics["model"] = model_path
     return metrics, results
 
 

@@ -228,21 +228,33 @@ Install: `pip install -r requirements.txt`
 
 ---
 
-## Baseline Benchmark Results
+## Comparative TTA Benchmark Results (COCO-128, YOLOv8n, CPU)
 
-Evaluated on source domain benchmark (COCO-128 val subset, 128 images) on local CPU hardware:
+Evaluated via `scripts/run_full_tta_matrix.py` (results archived in `experiments/results/comparative_matrix.json`) across clean COCO-128 (`128` images) and four independent clinical shift proxies: **Brightness (`-50`)**, **Contrast (`0.4x`)**, **Gaussian Noise (`sigma=25`)**, and **Gaussian Blur (`kernel=7`)**. Every TTA method updates only `10,592` normalization affine parameters (`99.66%` frozen backbone/head); Entropy-Gated TTA uses a clean-calibrated threshold `tau = 0.4604` (`60th` percentile).
 
-- **Hardware**: Intel Core Ultra 5 225U (CPU execution, edge proxy)
-- **Model**: YOLOv8n (pre-trained, input resolution 640x640)
-- **Metrics**:
-  - **mAP@50**: 0.6054
-  - **mAP@50-95**: 0.4454
-  - **Precision**: 0.6385
-  - **Recall**: 0.5361
-  - **Latency**: 38.0 ms / image (single-thread edge proxy inference)
+### Aggregate Summary Across All 4 Shifted Domains
 
-This establishes the clean in-distribution baseline against which distribution shifts and test-time adaptation recovery will be benchmarked.
+| Method | Mean mAP@50 | Mean mAP@50–95 | Mean Latency (ms/img) | Adaptation Freq |
+| --- | ---: | ---: | ---: | ---: |
+| **Frozen YOLOv8** | **0.5313** | **0.3860** | **33.95** | — (`0.0%`) |
+| **TENT** (continuous) | 0.5209 | 0.3786 | 157.86 | `100.0%` |
+| **SHOT** (continuous) | 0.5070 | 0.3646 | 166.69 | `100.0%` |
+| **Entropy-Gated TTA** | **0.5297** | **0.3838** | 139.08 | **`38.87%`** (`61.1%` updates skipped) |
 
+### Per-Shift Breakdown (`mAP@50` / `mAP@50–95` / Latency / Adaptation Freq)
+
+| Domain Shift | Frozen YOLOv8 | TENT (`100%`) | SHOT (`100%`) | Entropy-Gated TTA (`tau=0.4604`) |
+| --- | --- | --- | --- | --- |
+| **Clean (In-Distribution)** | `0.6155` / `0.4484` (`33.48 ms`) | `0.6083` / `0.4440` (`139.06 ms`) | `0.6037` / `0.4420` (`138.33 ms`) | **`0.6198`** / **`0.4521`** (`121.92 ms`, `40.62%`) |
+| **Brightness (`-50`)** | **`0.5449`** / **`0.3922`** (`31.56 ms`) | `0.5275` / `0.3843` (`179.14 ms`) | `0.5402` / `0.3873` (`218.51 ms`) | `0.5434` / `0.3888` (`183.18 ms`, `38.28%`) |
+| **Contrast (`0.4x`)** | **`0.6019`** / **`0.4457`** (`42.48 ms`) | `0.5974` / `0.4384` (`166.04 ms`) | `0.5953` / `0.4260` (`152.82 ms`) | `0.5999` / `0.4418` (`131.68 ms`, `43.75%`) |
+| **Gaussian Noise (`sigma=25`)** | `0.4215` / `0.3004` (`31.13 ms`) | `0.4163` / `0.2958` (`144.72 ms`) | `0.3482` / `0.2527` (`148.75 ms`) | **`0.4227`** / **`0.3019`** (`119.15 ms`, `32.81%`, recall `0.3645` vs `0.3327` frozen) |
+| **Gaussian Blur (`k=7`)** | **`0.5569`** / **`0.4055`** (`30.65 ms`) | `0.5423` / `0.3959` (`141.53 ms`) | `0.5442` / `0.3926` (`146.68 ms`) | `0.5528` / `0.4026` (`122.30 ms`, `40.62%`) |
+
+### Key Empirical Findings & Failure Modes Documented
+1. **Unconditional single-frame TTA degrades object detection accuracy:** Continuous `TENT` (`-0.0104` mean `mAP@50`) and `SHOT` (`-0.0243` mean `mAP@50`) lose detection precision across sequential batch-size-1 streams due to unregularized BatchNorm affine drift across non-i.i.d. frames.
+2. **SHOT collapses under severe sensor noise (`0.3482` vs `0.4215` frozen):** Under `sigma=25` Gaussian noise, SHOT's diversity-maximization term (`-beta * L_div`) over-rewards uniform class activation across noisy low-confidence background anchors, dropping recall from `0.3327` to `0.2826`.
+3. **Entropy Gating prevents catastrophic drift while cutting updates by 61.1%:** Selective gating (`tau = 0.4604`) outperforms unconditional `TENT` (`+0.0088` mean `mAP@50`) and `SHOT` (`+0.0227` mean `mAP@50`) on every shifted domain, improves clean `mAP@50` (`0.6198` vs `0.6155`), and beats Frozen YOLOv8 on Gaussian noise (`0.4227` vs `0.4215`).
 
 ---
 

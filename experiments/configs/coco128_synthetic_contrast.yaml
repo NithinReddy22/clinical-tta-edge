@@ -80,6 +80,6 @@ names:
   78: hair drier
   79: toothbrush
 nc: 80
-path: C:/Users/nithi/OneDrive/Desktop/ProjectsMS/clinical-tta-edge/data/coco128_synthetic_contrast
+path: C:/Users/nithi/OneDrive/Desktop/Projects/clinical-tta-edge/data/coco128_synthetic_contrast
 train: images/val
 val: images/val

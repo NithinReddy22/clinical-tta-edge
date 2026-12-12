@@ -40,7 +40,7 @@ root_dir = str(Path(__file__).resolve().parent)
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
-from baseline.evaluate import evaluate, save_results
+from baseline.evaluate import evaluate, evaluate_loaded_yolo, save_results
 from baseline.entropy_analysis import run_entropy_shift_analysis, resolve_image_paths, compute_binary_entropy
 from methods.tent import TENTAdapter, YOLOv8TENT
 from methods.shot import SHOTAdapter, YOLOv8SHOT
@@ -189,8 +189,7 @@ def run_comparative_benchmark(
     print("\n[3/5] Evaluating TENT Stream Adaptation...")
     tent_adapter = TENTAdapter(model_path=model_path, device=device)
     tent_stream = run_adapter_stream(tent_adapter, target_data, max_images=max_images)
-    # Evaluate adapted model mAP
-    tent_eval, _ = evaluate(model_path=model_path, data_yaml=target_data, split="val", device=device)
+    tent_eval, _ = evaluate_loaded_yolo(tent_adapter._yolo, data_yaml=target_data, split="val", device=device)
     results["benchmarks"]["tent_adapted"] = {
         "mAP50": tent_eval["mAP50"],
         "mAP50_95": tent_eval["mAP50_95"],
@@ -206,7 +205,7 @@ def run_comparative_benchmark(
     print("\n[4/5] Evaluating SHOT Stream Adaptation...")
     shot_adapter = SHOTAdapter(model_path=model_path, device=device)
     shot_stream = run_adapter_stream(shot_adapter, target_data, max_images=max_images)
-    shot_eval, _ = evaluate(model_path=model_path, data_yaml=target_data, split="val", device=device)
+    shot_eval, _ = evaluate_loaded_yolo(shot_adapter._yolo, data_yaml=target_data, split="val", device=device)
     results["benchmarks"]["shot_adapted"] = {
         "mAP50": shot_eval["mAP50"],
         "mAP50_95": shot_eval["mAP50_95"],
@@ -222,9 +221,18 @@ def run_comparative_benchmark(
     print("\n[5/5] Evaluating Entropy-Gated TENT Adaptation...")
     gated_adapter = EntropyGatedTENT(model_path=model_path, device=device, entropy_threshold=0.20)
     image_paths = resolve_image_paths(target_data, split="val", max_images=max_images)
+    gated_latencies = []
     for p in image_paths:
+        t0 = time.perf_counter()
         _ = gated_adapter.adapt_and_predict(p)
+        gated_latencies.append((time.perf_counter() - t0) * 1000.0)
+    gated_eval, _ = evaluate_loaded_yolo(gated_adapter._yolo, data_yaml=target_data, split="val", device=device)
     results["benchmarks"]["entropy_gated_tent"] = {
+        "mAP50": gated_eval["mAP50"],
+        "mAP50_95": gated_eval["mAP50_95"],
+        "precision": gated_eval["precision"],
+        "recall": gated_eval["recall"],
+        "mean_latency_ms": float(np.mean(gated_latencies)) if gated_latencies else 0.0,
         "total_frames": gated_adapter.stats["total_frames"],
         "adapted_frames": gated_adapter.stats["adapted_frames"],
         "adaptation_rate_pct": float(gated_adapter.adaptation_rate * 100.0),
