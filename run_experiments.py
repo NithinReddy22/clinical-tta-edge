@@ -40,7 +40,7 @@ root_dir = str(Path(__file__).resolve().parent)
 if root_dir not in sys.path:
     sys.path.insert(0, root_dir)
 
-from baseline.evaluate import evaluate, evaluate_loaded_yolo, save_results
+from baseline.evaluate import evaluate, evaluate_loaded_yolo, evaluate_online_tta_stream, save_results
 from baseline.entropy_analysis import run_entropy_shift_analysis, resolve_image_paths, compute_binary_entropy
 from methods.tent import TENTAdapter, YOLOv8TENT
 from methods.shot import SHOTAdapter, YOLOv8SHOT
@@ -185,61 +185,56 @@ def run_comparative_benchmark(
     }
     print(f"  Shifted mAP50: {shifted_metrics['mAP50']:.4f} (Drop: {results['benchmarks']['shifted_baseline_no_tta']['mAP50_drop']:.4f})")
 
-    # 3. TENT Stream Adaptation
-    print("\n[3/5] Evaluating TENT Stream Adaptation...")
+    # 3. TENT Online Prequential Adaptation
+    print("\n[3/5] Evaluating TENT Online Prequential Stream Adaptation...")
     tent_adapter = TENTAdapter(model_path=model_path, device=device)
-    tent_stream = run_adapter_stream(tent_adapter, target_data, max_images=max_images)
-    tent_eval, _ = evaluate_loaded_yolo(tent_adapter._yolo, data_yaml=target_data, split="val", device=device)
+    tent_eval = evaluate_online_tta_stream(
+        tent_adapter._yolo, data_yaml=target_data, split="val", device=device, adapter=tent_adapter, gated=False
+    )
     results["benchmarks"]["tent_adapted"] = {
-        "mAP50": tent_eval["mAP50"],
-        "mAP50_95": tent_eval["mAP50_95"],
-        "precision": tent_eval["precision"],
-        "recall": tent_eval["recall"],
-        "mean_latency_ms": tent_stream["mean_latency_ms"],
-        "adapted_params": tent_adapter.adapted_param_count,
+        **tent_eval,
         "mAP50_recovery": float(tent_eval["mAP50"] - shifted_metrics["mAP50"]),
     }
-    print(f"  TENT Adapted mAP50: {tent_eval['mAP50']:.4f} | Latency: {tent_stream['mean_latency_ms']:.1f}ms")
+    print(f"  TENT Online mAP50: {tent_eval['mAP50']:.4f} | Latency: {tent_eval['latency_ms']:.1f}ms")
 
-    # 4. SHOT Stream Adaptation
-    print("\n[4/5] Evaluating SHOT Stream Adaptation...")
+    # 4. SHOT Online Prequential Adaptation
+    print("\n[4/5] Evaluating SHOT Online Prequential Stream Adaptation...")
     shot_adapter = SHOTAdapter(model_path=model_path, device=device)
-    shot_stream = run_adapter_stream(shot_adapter, target_data, max_images=max_images)
-    shot_eval, _ = evaluate_loaded_yolo(shot_adapter._yolo, data_yaml=target_data, split="val", device=device)
+    shot_eval = evaluate_online_tta_stream(
+        shot_adapter._yolo, data_yaml=target_data, split="val", device=device, adapter=shot_adapter, gated=False
+    )
     results["benchmarks"]["shot_adapted"] = {
-        "mAP50": shot_eval["mAP50"],
-        "mAP50_95": shot_eval["mAP50_95"],
-        "precision": shot_eval["precision"],
-        "recall": shot_eval["recall"],
-        "mean_latency_ms": shot_stream["mean_latency_ms"],
-        "adapted_params": shot_adapter.adapted_param_count,
+        **shot_eval,
         "mAP50_recovery": float(shot_eval["mAP50"] - shifted_metrics["mAP50"]),
     }
-    print(f"  SHOT Adapted mAP50: {shot_eval['mAP50']:.4f} | Latency: {shot_stream['mean_latency_ms']:.1f}ms")
+    print(f"  SHOT Online mAP50: {shot_eval['mAP50']:.4f} | Latency: {shot_eval['latency_ms']:.1f}ms")
 
-    # 5. Entropy-Gated TENT
-    print("\n[5/5] Evaluating Entropy-Gated TENT Adaptation...")
-    gated_adapter = EntropyGatedTENT(model_path=model_path, device=device, entropy_threshold=0.20)
-    image_paths = resolve_image_paths(target_data, split="val", max_images=max_images)
-    gated_latencies = []
-    for p in image_paths:
-        t0 = time.perf_counter()
-        _ = gated_adapter.adapt_and_predict(p)
-        gated_latencies.append((time.perf_counter() - t0) * 1000.0)
-    gated_eval, _ = evaluate_loaded_yolo(gated_adapter._yolo, data_yaml=target_data, split="val", device=device)
+    # 5. Entropy-Gated TENT Online Prequential Adaptation
+    print("\n[5/5] Evaluating Entropy-Gated TENT Online Prequential Adaptation...")
+    clean_imgs = resolve_image_paths(source_data, split="val", max_images=max_images)
+    gated_adapter = EntropyGatedTENT(model_path=model_path, device=device)
+    gated_adapter.calibrate_threshold(clean_imgs, percentile=60.0)
+    gated_eval = evaluate_online_tta_stream(
+        gated_adapter._yolo, data_yaml=target_data, split="val", device=device, adapter=gated_adapter, gated=True
+    )
+    overall_savings = round((1.0 - gated_eval["latency_ms"] / max(tent_eval["latency_ms"], 1e-6)) * 100.0, 2)
+    adapt_savings = round(
+        (1.0 - gated_eval["adapt_latency_ms"] / max(tent_eval["adapt_latency_ms"], 1e-6)) * 100.0, 2
+    )
     results["benchmarks"]["entropy_gated_tent"] = {
-        "mAP50": gated_eval["mAP50"],
-        "mAP50_95": gated_eval["mAP50_95"],
-        "precision": gated_eval["precision"],
-        "recall": gated_eval["recall"],
-        "mean_latency_ms": float(np.mean(gated_latencies)) if gated_latencies else 0.0,
+        **gated_eval,
         "total_frames": gated_adapter.stats["total_frames"],
         "adapted_frames": gated_adapter.stats["adapted_frames"],
-        "adaptation_rate_pct": float(gated_adapter.adaptation_rate * 100.0),
-        "compute_savings_pct": float(gated_adapter.compute_savings_pct),
+        "adaptation_rate_pct": round(gated_adapter.adaptation_rate * 100.0, 2),
+        "skipped_updates_pct": round(gated_adapter.skipped_updates_pct, 2),
+        "adapt_phase_savings_vs_tent_pct": adapt_savings,
+        "overall_compute_savings_vs_tent_pct": overall_savings,
     }
-    print(f"  Gated TENT adapted {gated_adapter.stats['adapted_frames']}/{gated_adapter.stats['total_frames']} frames ({gated_adapter.adaptation_rate*100:.1f}%)")
-    print(f"  Compute savings: {gated_adapter.compute_savings_pct:.1f}%")
+    print(
+        f"  Gated TENT adapted {gated_adapter.stats['adapted_frames']}/{gated_adapter.stats['total_frames']} frames "
+        f"(skipped updates: {gated_adapter.skipped_updates_pct:.1f}%)"
+    )
+    print(f"  Adapt-phase savings vs TENT: {adapt_savings:.1f}% | Overall compute savings vs TENT: {overall_savings:.1f}%")
 
     # Save Comparative Results
     summary_path = os.path.join(output_dir, "tta_comparison_results.json")

@@ -78,10 +78,9 @@ class EntropyGatedTENT(TENTAdapter):
             "adaptation_flags": [],
         }
 
-    def evaluate_entropy_only(self, image_tensor: torch.Tensor) -> float:
-        """Computes mean candidate detection entropy H(p) without computing parameter gradients."""
+    def score_entropy_from_predictions(self, out) -> float:
+        """Computes mean candidate detection entropy H(p) from raw YOLOv8 forward outputs."""
         with torch.no_grad():
-            out = self.model(image_tensor)
             preds = out[0] if isinstance(out, (list, tuple)) else out
             if preds.dim() == 3 and preds.shape[1] < preds.shape[2]:
                 preds = preds.transpose(1, 2)
@@ -93,6 +92,12 @@ class EntropyGatedTENT(TENTAdapter):
             p = torch.clamp(obj_conf[mask], 1e-6, 1.0 - 1e-6)
             ent = -(p * torch.log(p) + (1.0 - p) * torch.log(1.0 - p)).mean()
             return float(ent.item())
+
+    def evaluate_entropy_only(self, image_tensor: torch.Tensor) -> float:
+        """Computes mean candidate detection entropy H(p) without computing parameter gradients."""
+        with torch.no_grad():
+            out = self.model(image_tensor)
+        return self.score_entropy_from_predictions(out)
 
     def calibrate_threshold(self, sample_images: List[str], percentile: float = 80.0) -> float:
         """
@@ -146,22 +151,36 @@ class EntropyGatedTENT(TENTAdapter):
 
     @property
     def adaptation_rate(self) -> float:
-        """Fraction of frames that triggered adaptation (0.0 to 1.0)."""
+        """Fraction of frames that triggered a backward adaptation step (0.0 to 1.0)."""
         if self.stats["total_frames"] == 0:
             return 0.0
         return self.stats["adapted_frames"] / self.stats["total_frames"]
 
     @property
-    def compute_savings(self) -> float:
-        """Fraction of backward passes saved (0.0 to 1.0)."""
+    def skipped_update_rate(self) -> float:
+        """Fraction of frames where the backward adaptation update was skipped (0.0 to 1.0)."""
         if self.stats["total_frames"] == 0:
             return 0.0
         return self.stats["skipped_frames"] / self.stats["total_frames"]
 
     @property
+    def skipped_updates_pct(self) -> float:
+        """Percentage of frames where the backward adaptation update was skipped (0.0 to 100.0).
+
+        Note: Skipping a backward update does NOT equal overall compute savings, because
+        forward inference and detection entropy scoring still run on every frame.
+        """
+        return self.skipped_update_rate * 100.0
+
+    @property
+    def compute_savings(self) -> float:
+        """Backward-update skip fraction (alias of skipped_update_rate; distinct from overall compute savings)."""
+        return self.skipped_update_rate
+
+    @property
     def compute_savings_pct(self) -> float:
-        """Estimated percentage of backward-pass compute saved by gating (0.0 to 100.0)."""
-        return self.compute_savings * 100.0
+        """Backward-update skip percentage (alias of skipped_updates_pct; distinct from overall compute savings)."""
+        return self.skipped_updates_pct
 
 
 YOLOv8EntropyGated = EntropyGatedTENT

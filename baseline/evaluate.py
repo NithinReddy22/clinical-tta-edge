@@ -14,11 +14,12 @@ No adaptation is applied here. This is the baseline.
 """
 
 import argparse
-import json
 import csv
+import json
 import os
-from pathlib import Path
+import time
 from datetime import datetime, timezone
+from pathlib import Path
 
 # ---------------------------------------------------------------------------
 # Runtime imports — requires: pip install ultralytics
@@ -66,6 +67,145 @@ def evaluate_loaded_yolo(model: YOLO, data_yaml: str, split: str = "val", device
         "per_class_ap50": results.box.ap50.tolist() if hasattr(results.box, "ap50") else [],
     }
     return metrics, results
+
+
+def evaluate_online_tta_stream(
+    yolo: YOLO,
+    data_yaml: str,
+    split: str = "val",
+    device: str = "cpu",
+    adapter=None,
+    gated: bool = False,
+) -> dict:
+    """Prequential (predict-then-adapt) online evaluation over an image stream.
+
+    For every frame t:
+      1. Predicts with current weights theta_t (strictly BEFORE any gradient update on frame t)
+         and records frame predictions into Ultralytics DetectionValidator metrics.
+      2. Conditionally or unconditionally executes adapter.adapt_step(img_t) to produce theta_{t+1}
+         for subsequent frames.
+
+    Returns exact COCO mAP metrics together with separated inference vs. adaptation timing,
+    skipped-update rate, and adapted parameter counts.
+    """
+    from ultralytics.data.utils import check_det_dataset
+    from ultralytics.models.yolo.detect import DetectionValidator
+    from ultralytics.utils.checks import check_imgsz
+
+    validator = DetectionValidator(
+        args={
+            "model": getattr(adapter, "model_path", "yolov8n.pt"),
+            "data": data_yaml,
+            "split": split,
+            "batch": 1,
+            "imgsz": 640,
+            "conf": 0.001,
+            "iou": 0.6,
+            "device": device,
+            "rect": False,
+            "workers": 0,
+            "plots": False,
+            "save_json": False,
+            "verbose": False,
+            "val": True,
+        }
+    )
+    validator.training = False
+    validator.device = torch.device(device)
+    validator.args.quantize = None
+    validator.data = check_det_dataset(data_yaml, split=split)
+
+    raw_model = yolo.model.to(validator.device)
+    raw_model.eval()
+    stride = getattr(raw_model, "stride", torch.tensor([32]))
+    validator.stride = int(stride.max().item()) if isinstance(stride, torch.Tensor) else int(stride)
+    validator.names = yolo.names
+    validator.args.imgsz = check_imgsz(640, stride=validator.stride)
+    validator.dataloader = validator.get_dataloader(validator.data.get(split), 1)
+    validator.init_metrics(raw_model)
+
+    # Warmup runtime with synthetic input so initial frame timings are unbiased
+    dummy = torch.zeros((1, 3, validator.args.imgsz, validator.args.imgsz), device=validator.device, dtype=torch.float32)
+    with torch.no_grad():
+        for _ in range(2):
+            _ = raw_model(dummy)
+
+    if adapter is not None:
+        adapter.reset()
+        adapter._configure_parameters()
+        if gated and hasattr(adapter, "reset_stats"):
+            adapter.reset_stats()
+
+    predict_latencies_ms = []
+    adapt_latencies_ms = []
+    total_latencies_ms = []
+    adapted_count = 0
+    total_frames = 0
+
+    for batch in validator.dataloader:
+        total_frames += 1
+        batch = validator.preprocess(batch)
+
+        # Step 1: Online prediction using weights theta_t BEFORE adapting on frame t
+        t_pred0 = time.perf_counter()
+        with torch.no_grad():
+            raw_preds = raw_model(batch["img"])
+        preds = validator.postprocess(raw_preds)
+        validator.update_metrics(preds, batch)
+        pred_ms = (time.perf_counter() - t_pred0) * 1000.0
+
+        # Step 2: Post-prediction adaptation theta_t -> theta_{t+1}
+        adapt_ms = 0.0
+        did_adapt = False
+        if adapter is not None:
+            t_adapt0 = time.perf_counter()
+            if gated:
+                ent = adapter.score_entropy_from_predictions(raw_preds)
+                adapter.stats["total_frames"] += 1
+                adapter.stats["entropy_history"].append(ent)
+                if ent > adapter.entropy_threshold:
+                    adapter.adapt_step(batch["img"])
+                    did_adapt = True
+                    adapter.stats["adapted_frames"] += 1
+                else:
+                    adapter.stats["skipped_frames"] += 1
+                adapter.stats["adaptation_flags"].append(did_adapt)
+            else:
+                adapter.adapt_step(batch["img"])
+                did_adapt = True
+            adapt_ms = (time.perf_counter() - t_adapt0) * 1000.0
+
+        if did_adapt:
+            adapted_count += 1
+
+        predict_latencies_ms.append(pred_ms)
+        adapt_latencies_ms.append(adapt_ms)
+        total_latencies_ms.append(pred_ms + adapt_ms)
+
+    validator.gather_stats()
+    stats = validator.get_stats()
+
+    adapt_freq_pct = round((adapted_count / total_frames) * 100.0, 2) if total_frames else 0.0
+    skipped_updates_pct = round(100.0 - adapt_freq_pct, 2) if adapter is not None else 0.0
+
+    return {
+        "evaluation_protocol": "online_prequential",
+        "data": data_yaml,
+        "split": split,
+        "device": device,
+        "n_frames": total_frames,
+        "mAP50": round(float(stats["metrics/mAP50(B)"]), 4),
+        "mAP50_95": round(float(stats["metrics/mAP50-95(B)"]), 4),
+        "precision": round(float(stats["metrics/precision(B)"]), 4),
+        "recall": round(float(stats["metrics/recall(B)"]), 4),
+        "predict_latency_ms": round(float(np.mean(predict_latencies_ms)), 2),
+        "adapt_latency_ms": round(float(np.mean(adapt_latencies_ms)), 2),
+        "latency_ms": round(float(np.mean(total_latencies_ms)), 2),
+        "adaptation_freq_pct": adapt_freq_pct,
+        "skipped_updates_pct": skipped_updates_pct,
+        "adapted_frames": adapted_count,
+        "adapted_params": adapter.adapted_param_count if adapter is not None else 0,
+    }
 
 
 def evaluate(model_path: str, data_yaml: str, split: str = "val", device: str = "cpu"):

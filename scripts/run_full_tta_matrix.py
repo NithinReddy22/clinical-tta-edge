@@ -1,17 +1,20 @@
-"""Full Comparative TTA Benchmark Matrix across Brightness, Contrast, Noise, and Blur Shifts.
+"""Full Online Prequential TTA Benchmark Matrix across Brightness, Contrast, Noise, and Blur Shifts.
 
-Evaluates:
+Evaluates frame-by-frame online (predict-then-adapt) performance so every frame's prediction is
+recorded BEFORE the adaptation update triggered by that frame:
   - Frozen YOLOv8 (no adaptation)
   - TENT (entropy minimization on BN affine params)
   - SHOT (entropy minimization + class diversity maximization)
   - Entropy-Gated TTA (selective BN adaptation with calibrated threshold tau)
 
-Outputs verified JSON + Markdown table to experiments/results/comparative_matrix.json
+Explicitly separates skipped backward updates (%), adaptation-phase time savings (%), and
+overall end-to-end wall-clock compute savings vs. continuous TENT (%).
+
+Outputs verified JSON to experiments/results/comparative_matrix.json
 """
 
 import json
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,7 +26,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from baseline.entropy_analysis import resolve_image_paths  # noqa: E402
-from baseline.evaluate import evaluate_loaded_yolo  # noqa: E402
+from baseline.evaluate import evaluate_online_tta_stream  # noqa: E402
 from methods.entropy_gating import EntropyGatedTENT  # noqa: E402
 from methods.shot import SHOTAdapter  # noqa: E402
 from methods.tent import TENTAdapter  # noqa: E402
@@ -37,59 +40,6 @@ DOMAINS = [
 ]
 
 
-def _measure_frozen_latency(model_path: str, image_paths: list[str], device: str) -> float:
-    yolo = YOLO(model_path)
-    yolo.model.to(device).eval()
-    # Warmup
-    for p in image_paths[:3]:
-        _ = yolo(p, verbose=False, conf=0.25)
-    latencies = []
-    for p in image_paths:
-        t0 = time.perf_counter()
-        _ = yolo(p, verbose=False, conf=0.25)
-        latencies.append((time.perf_counter() - t0) * 1000.0)
-    return round(float(np.mean(latencies)), 2)
-
-
-def _run_tta_and_eval(adapter, data_yaml: str, image_paths: list[str], device: str, gated: bool = False) -> dict:
-    adapter.reset()
-    adapter._configure_parameters()
-    if gated:
-        adapter.reset_stats()
-
-    # Warmup 2 frames then reset so metrics reflect clean 128-frame stream
-    for p in image_paths[:2]:
-        if gated:
-            _ = adapter.adapt_and_predict(p, conf=0.25)
-        else:
-            _ = adapter.adapt_and_predict(p, conf=0.25)
-    adapter.reset()
-    adapter._configure_parameters()
-    if gated:
-        adapter.reset_stats()
-
-    latencies = []
-    for p in image_paths:
-        t0 = time.perf_counter()
-        _ = adapter.adapt_and_predict(p, conf=0.25)
-        latencies.append((time.perf_counter() - t0) * 1000.0)
-
-    adapt_freq_pct = round(adapter.adaptation_rate * 100.0, 2) if gated else 100.0
-    mean_latency_ms = round(float(np.mean(latencies)), 2)
-    adapted_params = adapter.adapted_param_count
-
-    eval_metrics, _ = evaluate_loaded_yolo(adapter._yolo, data_yaml=data_yaml, split="val", device=device)
-    return {
-        "mAP50": round(eval_metrics["mAP50"], 4),
-        "mAP50_95": round(eval_metrics["mAP50_95"], 4),
-        "precision": round(eval_metrics["precision"], 4),
-        "recall": round(eval_metrics["recall"], 4),
-        "latency_ms": mean_latency_ms,
-        "adaptation_freq_pct": adapt_freq_pct,
-        "adapted_params": adapted_params,
-    }
-
-
 def main():
     model_path = "yolov8n.pt"
     device = "cpu"
@@ -101,31 +51,27 @@ def main():
     matrix: dict[str, dict] = {}
 
     for domain_name, data_yaml in DOMAINS:
-        print(f"\n=== Evaluating Domain: {domain_name} ({data_yaml}) ===")
-        imgs = resolve_image_paths(data_yaml, split="val", max_images=128)
+        print(f"\n=== Online Prequential Evaluation: {domain_name} ({data_yaml}) ===")
 
-        # 1. Frozen YOLOv8
+        # 1. Frozen YOLOv8 (predict-only, zero adaptation)
         frozen_yolo = YOLO(model_path)
-        frozen_eval, _ = evaluate_loaded_yolo(frozen_yolo, data_yaml=data_yaml, split="val", device=device)
-        frozen_lat = _measure_frozen_latency(model_path, imgs, device)
-        frozen_res = {
-            "mAP50": round(frozen_eval["mAP50"], 4),
-            "mAP50_95": round(frozen_eval["mAP50_95"], 4),
-            "precision": round(frozen_eval["precision"], 4),
-            "recall": round(frozen_eval["recall"], 4),
-            "latency_ms": frozen_lat,
-            "adaptation_freq_pct": 0.0,
-        }
+        frozen_res = evaluate_online_tta_stream(
+            frozen_yolo, data_yaml=data_yaml, split="val", device=device, adapter=None
+        )
 
-        # 2. TENT
+        # 2. TENT (online predict-then-adapt on every frame)
         tent_adapter = TENTAdapter(model_path=model_path, device=device, lr=1e-4, steps=1)
-        tent_res = _run_tta_and_eval(tent_adapter, data_yaml, imgs, device, gated=False)
+        tent_res = evaluate_online_tta_stream(
+            tent_adapter._yolo, data_yaml=data_yaml, split="val", device=device, adapter=tent_adapter, gated=False
+        )
 
-        # 3. SHOT
+        # 3. SHOT (online predict-then-adapt on every frame)
         shot_adapter = SHOTAdapter(model_path=model_path, device=device, lr=1e-4, steps=1, diversity_weight=0.4)
-        shot_res = _run_tta_and_eval(shot_adapter, data_yaml, imgs, device, gated=False)
+        shot_res = evaluate_online_tta_stream(
+            shot_adapter._yolo, data_yaml=data_yaml, split="val", device=device, adapter=shot_adapter, gated=False
+        )
 
-        # 4. Entropy-Gated TTA
+        # 4. Entropy-Gated TTA (online predict -> score entropy -> conditionally adapt)
         gated_adapter = EntropyGatedTENT(
             model_path=model_path,
             device=device,
@@ -133,7 +79,17 @@ def main():
             lr=1e-4,
             steps=1,
         )
-        gated_res = _run_tta_and_eval(gated_adapter, data_yaml, imgs, device, gated=True)
+        gated_res = evaluate_online_tta_stream(
+            gated_adapter._yolo, data_yaml=data_yaml, split="val", device=device, adapter=gated_adapter, gated=True
+        )
+        tent_total = max(tent_res["latency_ms"], 1e-6)
+        tent_adapt = max(tent_res["adapt_latency_ms"], 1e-6)
+        gated_res["adapt_phase_savings_vs_tent_pct"] = round(
+            (1.0 - gated_res["adapt_latency_ms"] / tent_adapt) * 100.0, 2
+        )
+        gated_res["overall_compute_savings_vs_tent_pct"] = round(
+            (1.0 - gated_res["latency_ms"] / tent_total) * 100.0, 2
+        )
 
         matrix[domain_name] = {
             "frozen_yolov8": frozen_res,
@@ -143,21 +99,39 @@ def main():
         }
         print(json.dumps({domain_name: matrix[domain_name]}, indent=2))
 
-    # Compute aggregate mean across the 4 shifted domains
+    # Aggregate means across the 4 shifted domains
     shift_domains = ["brightness", "contrast", "noise", "blur"]
     shift_means = {}
     for method in ("frozen_yolov8", "tent", "shot", "entropy_gated_tta"):
-        shift_means[method] = {
+        summary = {
             "mean_mAP50": round(float(np.mean([matrix[d][method]["mAP50"] for d in shift_domains])), 4),
             "mean_mAP50_95": round(float(np.mean([matrix[d][method]["mAP50_95"] for d in shift_domains])), 4),
+            "mean_predict_latency_ms": round(
+                float(np.mean([matrix[d][method]["predict_latency_ms"] for d in shift_domains])), 2
+            ),
+            "mean_adapt_latency_ms": round(
+                float(np.mean([matrix[d][method]["adapt_latency_ms"] for d in shift_domains])), 2
+            ),
             "mean_latency_ms": round(float(np.mean([matrix[d][method]["latency_ms"] for d in shift_domains])), 2),
             "mean_adaptation_freq_pct": round(
                 float(np.mean([matrix[d][method]["adaptation_freq_pct"] for d in shift_domains])), 2
             ),
+            "mean_skipped_updates_pct": round(
+                float(np.mean([matrix[d][method]["skipped_updates_pct"] for d in shift_domains])), 2
+            ),
         }
+        if method == "entropy_gated_tta":
+            summary["mean_adapt_phase_savings_vs_tent_pct"] = round(
+                float(np.mean([matrix[d][method]["adapt_phase_savings_vs_tent_pct"] for d in shift_domains])), 2
+            )
+            summary["mean_overall_compute_savings_vs_tent_pct"] = round(
+                float(np.mean([matrix[d][method]["overall_compute_savings_vs_tent_pct"] for d in shift_domains])), 2
+            )
+        shift_means[method] = summary
 
     report = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
+        "evaluation_protocol": "online_prequential_predict_then_adapt",
         "model": model_path,
         "device": device,
         "calibrated_tau": calibrated_tau,
@@ -167,7 +141,7 @@ def main():
 
     out_path = ROOT_DIR / "experiments" / "results" / "comparative_matrix.json"
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(f"\nSaved comparative benchmark matrix to {out_path}")
+    print(f"\nSaved online prequential benchmark matrix to {out_path}")
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ import numpy as np
 import cv2
 
 from baseline.entropy_analysis import compute_binary_entropy
+from baseline.evaluate import evaluate_online_tta_stream
 from baseline.dataset_setup import apply_synthetic_shift, make_shifted_data_yaml
 from methods.tent import TENTAdapter, detection_entropy
 from methods.shot import SHOTAdapter, detection_shot_loss
@@ -129,7 +130,9 @@ def test_entropy_gated_adaptation():
     assert gated.stats["total_frames"] == 1
     assert gated.stats["adapted_frames"] + gated.stats["skipped_frames"] == 1
     assert 0.0 <= gated.adaptation_rate <= 1.0
+    assert 0.0 <= gated.skipped_update_rate <= 1.0
     assert 0.0 <= gated.compute_savings <= 1.0
+    assert np.isclose(gated.adaptation_rate + gated.skipped_update_rate, 1.0)
 
 
 def test_ttt_aux_head():
@@ -144,3 +147,45 @@ def test_ttt_aux_head():
     loss = adapter.adapt_step(dummy_x)
     assert np.isfinite(loss)
     adapter.reset()
+
+
+def test_online_prequential_predict_before_adapt():
+    """Verify online evaluation records every frame prediction before adapting weights on that frame."""
+    with tempfile.TemporaryDirectory() as temp_dir:
+        img_dir = os.path.join(temp_dir, "images", "val")
+        lbl_dir = os.path.join(temp_dir, "labels", "val")
+        os.makedirs(img_dir)
+        os.makedirs(lbl_dir)
+
+        img = (np.ones((320, 320, 3)) * 110).astype(np.uint8)
+        cv2.imwrite(os.path.join(img_dir, "frame1.jpg"), img)
+        with open(os.path.join(lbl_dir, "frame1.txt"), "w") as f:
+            f.write("0 0.5 0.5 0.3 0.3\n")
+
+        import yaml
+        from ultralytics import YOLO
+
+        yaml_path = os.path.join(temp_dir, "tiny.yaml")
+        with open(yaml_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(
+                {"path": temp_dir, "train": "images/val", "val": "images/val", "names": {i: f"c{i}" for i in range(80)}},
+                f,
+            )
+
+        frozen = YOLO("yolov8n.pt")
+        frozen_res = evaluate_online_tta_stream(frozen, data_yaml=yaml_path, split="val", device="cpu", adapter=None)
+
+        tent = TENTAdapter(model_path="yolov8n.pt", device="cpu")
+        first_bn = next(p for p in tent.model.parameters() if p.requires_grad)
+        before_val = first_bn.clone()
+
+        tent_res = evaluate_online_tta_stream(
+            tent._yolo, data_yaml=yaml_path, split="val", device="cpu", adapter=tent, gated=False
+        )
+        # Single-frame online evaluation must predict frame 1 before adapting, so metrics match Frozen
+        assert tent_res["evaluation_protocol"] == "online_prequential"
+        assert np.isclose(tent_res["mAP50"], frozen_res["mAP50"], atol=1e-4)
+        # Yet adaptation DID happen after prediction for subsequent frames
+        assert not torch.equal(first_bn, before_val)
+        assert tent_res["adapt_latency_ms"] > 0.0
+        assert tent_res["skipped_updates_pct"] == 0.0
